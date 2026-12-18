@@ -1,0 +1,19 @@
+# Environment & secrets
+.env
+*.env.local
+
+# Runtime data & certificates
+config/authentik/certs/*
+!config/authentik/certs/.gitkeep
+data/
+
+# Backups
+backups/*
+!backups/.gitkeep
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log

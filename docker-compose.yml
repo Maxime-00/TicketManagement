@@ -1,0 +1,231 @@
+x-zammad-env: &zammad-env
+  POSTGRESQL_HOST: zammad-postgresql
+  POSTGRESQL_PORT: 5432
+  POSTGRESQL_USER: ${ZAMMAD_PG_USER:-zammad}
+  POSTGRESQL_PASS: ${ZAMMAD_PG_PASS:?ZAMMAD_PG_PASS must be set in .env}
+  POSTGRESQL_DB: ${ZAMMAD_PG_DB:-zammad_production}
+  POSTGRESQL_OPTIONS: ?pool=50
+  ELASTICSEARCH_HOST: zammad-elasticsearch
+  ELASTICSEARCH_PORT: 9200
+  ELASTICSEARCH_SCHEMA: http
+  ELASTICSEARCH_ENABLED: "true"
+  MEMCACHED_HOST: zammad-memcached
+  MEMCACHED_PORT: 11211
+  REDIS_URL: redis://zammad-redis:6379
+  TZ: ${TZ:-Europe/Brussels}
+
+x-zammad-service: &zammad-service
+  image: ghcr.io/zammad/zammad:${ZAMMAD_VERSION:-latest}
+  restart: ${RESTART_POLICY:-unless-stopped}
+  environment:
+    <<: *zammad-env
+  volumes:
+    - zammad-storage:/opt/zammad/storage
+  networks:
+    - zammad-internal
+
+x-authentik-env: &authentik-env
+  AUTHENTIK_POSTGRESQL__HOST: authentik-postgresql
+  AUTHENTIK_POSTGRESQL__USER: ${AUTHENTIK_PG_USER:-authentik}
+  AUTHENTIK_POSTGRESQL__NAME: ${AUTHENTIK_PG_DB:-authentik}
+  AUTHENTIK_POSTGRESQL__PASSWORD: ${AUTHENTIK_PG_PASS:?AUTHENTIK_PG_PASS must be set in .env}
+  AUTHENTIK_SECRET_KEY: ${AUTHENTIK_SECRET_KEY:?AUTHENTIK_SECRET_KEY must be set in .env}
+  AUTHENTIK_ERROR_REPORTING__ENABLED: ${AUTHENTIK_ERROR_REPORTING__ENABLED:-false}
+  TZ: ${TZ:-Europe/Brussels}
+
+services:
+  # ============================================================================
+  # ZAMMAD STACK
+  # ============================================================================
+  zammad-postgresql:
+    image: postgres:16-alpine
+    restart: ${RESTART_POLICY:-unless-stopped}
+    environment:
+      POSTGRES_USER: ${ZAMMAD_PG_USER:-zammad}
+      POSTGRES_PASSWORD: ${ZAMMAD_PG_PASS:?ZAMMAD_PG_PASS must be set in .env}
+      POSTGRES_DB: ${ZAMMAD_PG_DB:-zammad_production}
+      TZ: ${TZ:-Europe/Brussels}
+    volumes:
+      - zammad-postgresql-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    networks:
+      - zammad-internal
+
+  zammad-redis:
+    image: redis:7-alpine
+    restart: ${RESTART_POLICY:-unless-stopped}
+    volumes:
+      - zammad-redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - zammad-internal
+
+  zammad-memcached:
+    image: memcached:1.6-alpine
+    restart: ${RESTART_POLICY:-unless-stopped}
+    command: memcached -m ${MEMCACHED_MEMORY:-256}M
+    networks:
+      - zammad-internal
+
+  zammad-elasticsearch:
+    image: elasticsearch:${ELASTICSEARCH_VERSION:-8.17.4}
+    restart: ${RESTART_POLICY:-unless-stopped}
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      ES_JAVA_OPTS: ${ELASTICSEARCH_JAVA_OPTS:--Xms1g -Xmx1g}
+    volumes:
+      - zammad-elasticsearch-data:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9200/_cluster/health || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+    networks:
+      - zammad-internal
+
+  zammad-init:
+    <<: *zammad-service
+    command: ["zammad-init"]
+    restart: on-failure
+    depends_on:
+      zammad-postgresql:
+        condition: service_healthy
+      zammad-elasticsearch:
+        condition: service_healthy
+
+  zammad-railsserver:
+    <<: *zammad-service
+    command: ["zammad-railsserver"]
+    depends_on:
+      zammad-init:
+        condition: service_completed_successfully
+      zammad-memcached:
+        condition: service_started
+      zammad-redis:
+        condition: service_healthy
+    networks:
+      - zammad-internal
+      - sso-network
+
+  zammad-scheduler:
+    <<: *zammad-service
+    command: ["zammad-scheduler"]
+    depends_on:
+      zammad-railsserver:
+        condition: service_started
+
+  zammad-websocket:
+    <<: *zammad-service
+    command: ["zammad-websocket"]
+    depends_on:
+      zammad-railsserver:
+        condition: service_started
+
+  zammad-nginx:
+    <<: *zammad-service
+    command: ["zammad-nginx"]
+    environment:
+      <<: *zammad-env
+      NGINX_SERVER_NAME: ${NGINX_SERVER_NAME:-_}
+      NGINX_SERVER_SCHEME: ${NGINX_SERVER_SCHEME:-http}
+    ports:
+      - "${ZAMMAD_HTTP_PORT:-8080}:8080"
+    depends_on:
+      zammad-railsserver:
+        condition: service_started
+      zammad-websocket:
+        condition: service_started
+    networks:
+      - zammad-internal
+      - sso-network
+
+  # ============================================================================
+  # AUTHENTIK STACK (Identity Provider / SSO)
+  # ============================================================================
+  authentik-postgresql:
+    image: postgres:16-alpine
+    restart: ${RESTART_POLICY:-unless-stopped}
+    environment:
+      POSTGRES_USER: ${AUTHENTIK_PG_USER:-authentik}
+      POSTGRES_PASSWORD: ${AUTHENTIK_PG_PASS:?AUTHENTIK_PG_PASS must be set in .env}
+      POSTGRES_DB: ${AUTHENTIK_PG_DB:-authentik}
+      TZ: ${TZ:-Europe/Brussels}
+    volumes:
+      - authentik-postgresql-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    networks:
+      - authentik-internal
+
+  authentik-server:
+    image: ghcr.io/goauthentik/server:${AUTHENTIK_VERSION:-2026.2}
+    restart: ${RESTART_POLICY:-unless-stopped}
+    command: server
+    environment:
+      <<: *authentik-env
+    volumes:
+      - authentik-media:/media
+      - ./config/authentik/custom-templates:/templates
+    ports:
+      - "${AUTHENTIK_HTTP_PORT:-9000}:9000"
+      - "${AUTHENTIK_HTTPS_PORT:-9443}:9443"
+    depends_on:
+      authentik-postgresql:
+        condition: service_healthy
+    networks:
+      - authentik-internal
+      - sso-network
+
+  authentik-worker:
+    image: ghcr.io/goauthentik/server:${AUTHENTIK_VERSION:-2026.2}
+    restart: ${RESTART_POLICY:-unless-stopped}
+    command: worker
+    environment:
+      <<: *authentik-env
+    volumes:
+      - authentik-media:/media
+      - ./config/authentik/certs:/certs
+      - ./config/authentik/custom-templates:/templates
+      - ./config/authentik/blueprints:/blueprints/custom
+    depends_on:
+      authentik-postgresql:
+        condition: service_healthy
+    networks:
+      - authentik-internal
+
+# ==============================================================================
+# NETWORKS
+# ==============================================================================
+networks:
+  zammad-internal:
+    driver: bridge
+  authentik-internal:
+    driver: bridge
+  sso-network:
+    driver: bridge
+
+# ==============================================================================
+# VOLUMES
+# ==============================================================================
+volumes:
+  zammad-postgresql-data:
+  zammad-redis-data:
+  zammad-elasticsearch-data:
+  zammad-storage:
+  authentik-postgresql-data:
+  authentik-media:
